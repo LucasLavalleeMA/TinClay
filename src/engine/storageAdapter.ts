@@ -13,7 +13,7 @@ export interface DocumentFile {
 }
 
 interface NativeFile { content: string; path: string; modified: number }
-interface BrowserHandle {
+export interface BrowserHandle {
   name: string
   getFile(): Promise<File>
   createWritable(): Promise<{ write(content: string): Promise<void>; close(): Promise<void> }>
@@ -40,7 +40,7 @@ async function handleDatabase(): Promise<IDBDatabase> {
   })
 }
 
-async function browserHandle(path: string, handle?: BrowserHandle): Promise<BrowserHandle | undefined> {
+export async function browserHandle(path: string, handle?: BrowserHandle): Promise<BrowserHandle | undefined> {
   const db = await handleDatabase()
   try {
     return await new Promise((resolve, reject) => {
@@ -54,7 +54,7 @@ async function browserHandle(path: string, handle?: BrowserHandle): Promise<Brow
   } finally { db.close() }
 }
 
-async function browserHandlePath(handle: BrowserHandle): Promise<string> {
+export async function browserHandlePath(handle: BrowserHandle): Promise<string> {
   const db = await handleDatabase()
   let entries: Array<{ path: string; handle: BrowserHandle }>
   try {
@@ -137,6 +137,10 @@ function validateWorkspace(value: unknown): Workspace {
     throw new Error('This file is not a valid TinClay workspace.')
   }
   const workspace = value as Workspace
+  if (workspace.editorComments !== undefined && (!Array.isArray(workspace.editorComments) ||
+      workspace.editorComments.some((comment) => typeof comment !== 'string' || !comment.trimStart().startsWith('%') || /[\r\n]/.test(comment)))) {
+    throw new Error('Workspace contains invalid editor comments.')
+  }
   if (workspace.cellFormats !== undefined) {
     if (typeof workspace.cellFormats !== 'object' || workspace.cellFormats === null || Array.isArray(workspace.cellFormats)) throw new Error('Workspace contains invalid cell formatting.')
     for (const [key, format] of Object.entries(workspace.cellFormats)) {
@@ -159,6 +163,20 @@ function validateWorkspace(value: unknown): Workspace {
     }
   }
   for (const block of Object.values(workspace.blocks)) {
+    if (block?.importSource !== undefined) {
+      const source = block.importSource
+      if (!source || typeof source !== 'object' || typeof source.reference !== 'string' || !source.reference ||
+          typeof source.name !== 'string' || !source.name || !Number.isSafeInteger(source.column) || source.column < 0 ||
+          !Array.isArray(source.originalData) || !source.originalData.length ||
+          source.originalData.some((row) => !Array.isArray(row) || !row.length || row.some((item) =>
+            typeof item !== 'string' && (typeof item !== 'number' || !Number.isFinite(item)))) ||
+          source.originalEmptyCells !== undefined && (!Array.isArray(source.originalEmptyCells) ||
+            source.originalEmptyCells.some((cell) => !Array.isArray(cell) || cell.length !== 2 ||
+              !Number.isSafeInteger(cell[0]) || !Number.isSafeInteger(cell[1]) || cell[0] < 0 || cell[1] < 0 ||
+              !Array.isArray(source.originalData[cell[0]]) || cell[1] >= source.originalData[cell[0]].length))) {
+        throw new Error('Workspace contains an invalid CSV link.')
+      }
+    }
     if (block?.format?.alignment !== undefined && !['left', 'center', 'right'].includes(block.format.alignment)) {
       throw new Error('Workspace contains invalid variable alignment.')
     }

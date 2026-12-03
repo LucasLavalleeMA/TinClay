@@ -1,5 +1,5 @@
 import type { Data, Layout } from 'plotly.js'
-import type { PlotBlock, PlotSettings, VariableBlock } from '../types/workspace'
+import type { CellValue, PlotBlock, PlotSettings, VariableBlock } from '../types/workspace'
 import { hasMissingValues } from './missingValues'
 
 export const DEFAULT_PLOT_SETTINGS: PlotSettings = {
@@ -74,51 +74,100 @@ export function makePlotFigure(plot: PlotBlock, blocks: Record<string, VariableB
       (s.colorMin === undefined || s.colorMax === undefined || s.colorMin >= s.colorMax)) throw new Error('Color limits require a minimum below the maximum.')
   const series = [{ ySymbol: plot.ySymbol, label: plot.ySymbol, color: s.lineColor }, ...(matrix ? [] : plot.series ?? [])]
   const x = blocks[plot.xSymbol]
-  const usesX = !matrix && s.type !== 'histogram' && s.type !== 'box'
   const checkScale = (values: number[], scale: 'linear' | 'log', axis: string) => {
     if (scale === 'log' && values.some((value) => value <= 0)) throw new Error(`${axis} data must be positive for a logarithmic axis.`)
   }
+  const numericValues = (block: VariableBlock, symbol: string): number[] => {
+    const values = block.data.flat()
+    if (values.some((value) => typeof value !== 'number')) throw new Error(`Variable ${symbol} must contain numeric data for this chart.`)
+    return values as number[]
+  }
+  const categoryValues = (block: VariableBlock, symbol: string): string[] => {
+    const values = block.data.flat()
+    if (values.some((value) => typeof value !== 'string')) throw new Error(`Variable ${symbol} must contain string categories.`)
+    return values as string[]
+  }
+  const yBlocks = series.map((entry) => {
+    const block = blocks[entry.ySymbol]
+    if (!block) throw new Error(entry.ySymbol ? `Variable "${entry.ySymbol}" is missing.` : 'Choose a Y variable to plot.')
+    if (block.error) throw new Error(`Variable ${entry.ySymbol}: ${block.error}`)
+    if (hasMissingValues(block)) throw new Error(`Add values to ${entry.ySymbol} before plotting.`)
+    return block
+  })
+  const hasStrings = yBlocks.map((block) => block.data.flat().some((value) => typeof value === 'string'))
+  const hasNumbers = yBlocks.map((block) => block.data.flat().some((value) => typeof value === 'number'))
+  const categoricalBars = s.type === 'bar' && hasStrings.some(Boolean)
+  if (categoricalBars && hasNumbers.some(Boolean)) {
+    throw new Error('A categorical bar chart cannot mix string and numeric Y series.')
+  }
+  const usesX = !matrix && s.type !== 'histogram' && s.type !== 'box' && !categoricalBars
   if (usesX && plot.xSymbol && !x) throw new Error(`X variable "${plot.xSymbol}" is missing.`)
   if (usesX && x?.error) throw new Error(`X variable ${plot.xSymbol}: ${x.error}`)
   if (usesX && x && hasMissingValues(x)) throw new Error(`Add values to ${plot.xSymbol} before plotting.`)
-  const data: Data[] = series.map((entry) => {
-    const y = blocks[entry.ySymbol]
-    if (!y) throw new Error(entry.ySymbol ? `Variable "${entry.ySymbol}" is missing.` : 'Choose a Y variable to plot.')
-    if (y.error) throw new Error(`Variable ${entry.ySymbol}: ${y.error}`)
-    if (hasMissingValues(y)) throw new Error(`Add values to ${entry.ySymbol} before plotting.`)
-    const values = y.data.flat()
+  const categoryX = Boolean(usesX && x && x.data.flat().some((value) => typeof value === 'string'))
+  if (categoryX && (s.xScale === 'log' || s.xMin !== undefined || s.xMax !== undefined)) {
+    throw new Error('Categorical X data cannot use logarithmic scale or numeric axis limits.')
+  }
+  if (categoryX && s.type === 'bar' && s.barOrientation === 'h') {
+    throw new Error('Categorical X data requires vertical bar orientation.')
+  }
+  if (categoryX && x && x.data.flat().some((value) => typeof value !== 'string')) {
+    throw new Error(`Variable ${plot.xSymbol} must contain only strings to use categorical X values.`)
+  }
+  if (categoricalBars) {
+    const categoryAxisScale = s.barOrientation === 'h' ? s.yScale : s.xScale
+    if (categoryAxisScale === 'log' || (s.barOrientation === 'h' ? s.yMin !== undefined || s.yMax !== undefined : s.xMin !== undefined || s.xMax !== undefined)) {
+      throw new Error('Categorical axes cannot use logarithmic scale or numeric axis limits.')
+    }
+  }
+  const data: Data[] = series.map((entry, index) => {
+    const y = yBlocks[index]
+    const values: CellValue[] = y.data.flat()
     const name = entry.label || entry.ySymbol
     const marker = { color: entry.color, size: s.markerSize, symbol: s.markerSymbol, line: { color: s.markerLineColor, width: s.markerLineWidth } }
     const line = { color: entry.color, width: s.lineWidth, dash: s.lineDash, shape: s.lineShape }
     if (matrix) {
-      if (s.type === 'surface') checkScale(values, s.zScale, 'Z')
-      return { type: s.type === 'heatmap' ? 'heatmap' : s.type === 'contour' ? 'contour' : 'surface', z: y.data, x: (y.data[0] ?? []).map((_, index) => index + 1), y: y.data.map((_, index) => index + 1), colorscale: s.colorScale, showscale: s.showColorScale, opacity: s.opacity, ...(s.colorMin !== undefined && s.colorMax !== undefined ? { zmin: s.colorMin, zmax: s.colorMax } : {}) }
+      if (values.some((value) => typeof value !== 'number')) throw new Error(`Variable ${entry.ySymbol} must contain numeric data for a matrix chart.`)
+      const z = y.data as number[][]
+      if (s.type === 'surface') checkScale(values as number[], s.zScale, 'Z')
+      return { type: s.type === 'heatmap' ? 'heatmap' : s.type === 'contour' ? 'contour' : 'surface', z, x: (z[0] ?? []).map((_, index) => index + 1), y: z.map((_, index) => index + 1), colorscale: s.colorScale, showscale: s.showColorScale, opacity: s.opacity, ...(s.colorMin !== undefined && s.colorMax !== undefined ? { zmin: s.colorMin, zmax: s.colorMax } : {}) }
     }
+    if (categoricalBars) {
+      const counts = new Map<string, number>()
+      for (const category of categoryValues(y, entry.ySymbol)) counts.set(category, (counts.get(category) ?? 0) + 1)
+      const categoryNames = [...counts.keys()]
+      const categoryFrequency = [...counts.values()]
+      checkScale(categoryFrequency, s.barOrientation === 'h' ? s.xScale : s.yScale, 'Count')
+      return s.barOrientation === 'h'
+        ? { type: 'bar', x: categoryFrequency, y: categoryNames, name, marker: { color: entry.color }, opacity: s.opacity, orientation: 'h' }
+        : { type: 'bar', x: categoryNames, y: categoryFrequency, name, marker: { color: entry.color }, opacity: s.opacity }
+    }
+    const numericY = numericValues(y, entry.ySymbol)
     if (s.type === 'histogram') {
-      checkScale(values, s.xScale, 'X')
-      return { type: 'histogram', x: values, name, marker: { color: entry.color }, opacity: s.opacity, ...(s.histogramBinWidth ? { xbins: { size: s.histogramBinWidth } } : { nbinsx: s.histogramBins || undefined }), histnorm: s.histogramNorm }
+      checkScale(numericY, s.xScale, 'X')
+      return { type: 'histogram', x: numericY, name, marker: { color: entry.color }, opacity: s.opacity, ...(s.histogramBinWidth ? { xbins: { size: s.histogramBinWidth } } : { nbinsx: s.histogramBins || undefined }), histnorm: s.histogramNorm }
     }
     if (s.type === 'box') {
-      checkScale(values, s.yScale, 'Y')
-      return { type: 'box', y: values, name, marker: { color: entry.color }, line: { color: entry.color, width: s.lineWidth }, opacity: s.opacity }
+      checkScale(numericY, s.yScale, 'Y')
+      return { type: 'box', y: numericY, name, marker: { color: entry.color }, line: { color: entry.color, width: s.lineWidth }, opacity: s.opacity }
     }
-    const xValues = x?.data.flat() ?? values.map((_, index) => index + 1)
-    if (xValues.length !== values.length) throw new Error(`X and ${entry.ySymbol} must have the same number of values.`)
+    const xValues: CellValue[] = x?.data.flat() ?? numericY.map((_, index) => index + 1)
+    if (xValues.length !== numericY.length) throw new Error(`X and ${entry.ySymbol} must have the same number of values.`)
     const horizontal = s.type === 'bar' && s.barOrientation === 'h'
-    checkScale(horizontal ? values : xValues, s.xScale, 'X')
-    checkScale(horizontal ? xValues : values, s.yScale, 'Y')
+    if (!categoryX) checkScale(horizontal ? numericY : xValues as number[], s.xScale, 'X')
+    checkScale(horizontal ? xValues as number[] : numericY, s.yScale, 'Y')
     if (s.type === 'bar') return s.barOrientation === 'h'
-      ? { type: 'bar', x: values, y: xValues, name, marker: { color: entry.color }, opacity: s.opacity, orientation: 'h' }
-      : { type: 'bar', x: xValues, y: values, name, marker: { color: entry.color }, opacity: s.opacity }
-    return { type: 'scatter', x: xValues, y: values, name, mode: s.type === 'scatter' ? 'markers' : s.showMarkers ? 'lines+markers' : 'lines', marker, line, opacity: s.opacity, ...(s.type === 'area' ? { fill: 'tozeroy' as const } : {}) }
+      ? { type: 'bar', x: numericY, y: xValues, name, marker: { color: entry.color }, opacity: s.opacity, orientation: 'h' }
+      : { type: 'bar', x: xValues, y: numericY, name, marker: { color: entry.color }, opacity: s.opacity }
+    return { type: 'scatter', x: xValues, y: numericY, name, mode: s.type === 'scatter' ? 'markers' : s.showMarkers ? 'lines+markers' : 'lines', marker, line, opacity: s.opacity, ...(s.type === 'area' ? { fill: 'tozeroy' as const } : {}) }
   })
-  const xRange = axisRange(s.xMin, s.xMax, s.xScale, s.xReverse)
+  const xRange = categoryX ? undefined : axisRange(s.xMin, s.xMax, s.xScale, s.xReverse)
   const yRange = axisRange(s.yMin, s.yMax, s.yScale, s.yReverse)
   const zRange = s.type === 'surface' ? axisRange(s.zMin, s.zMax, s.zScale, s.zReverse) : undefined
   const horizontal = s.type === 'bar' && s.barOrientation === 'h'
-  const xLabel = s.xLabel || (matrix ? 'Column' : s.type === 'histogram' || horizontal ? plot.ySymbol : plot.xSymbol || 'Index')
-  const yLabel = s.yLabel || (matrix ? 'Row' : s.type === 'histogram' ? s.histogramNorm || 'Count' : horizontal ? plot.xSymbol || 'Index' : plot.ySymbol)
-  const axis = (title: string, scale: 'linear' | 'log', range: [number, number] | undefined, reverse: boolean, angle = 0) => ({
+  const xLabel = s.xLabel || (categoricalBars ? s.barOrientation === 'h' ? 'Count' : plot.ySymbol : matrix ? 'Column' : s.type === 'histogram' || horizontal ? plot.ySymbol : plot.xSymbol || 'Index')
+  const yLabel = s.yLabel || (categoricalBars ? s.barOrientation === 'h' ? plot.ySymbol : 'Count' : matrix ? 'Row' : s.type === 'histogram' ? s.histogramNorm || 'Count' : horizontal ? plot.xSymbol || 'Index' : plot.ySymbol)
+  const axis = (title: string, scale: 'linear' | 'log' | 'category', range: [number, number] | undefined, reverse: boolean, angle = 0) => ({
     title: { text: title }, type: scale, showgrid: s.showGrid, automargin: true,
     tickfont: { size: s.tickFontSize }, tickangle: angle, ...(s.gridColor ? { gridcolor: s.gridColor } : {}),
     ...(range ? { range } : { autorange: reverse ? 'reversed' as const : true as const }),
@@ -130,7 +179,7 @@ export function makePlotFigure(plot: PlotBlock, blocks: Record<string, VariableB
       autosize: true, margin: { l: 50, r: 12, t: s.showTitle ? 40 : 12, b: 42 },
       title: { text: s.showTitle ? plot.title : '' }, paper_bgcolor: background, plot_bgcolor: background,
       font: { family: 'Segoe UI, sans-serif', size: s.fontSize, color: dark ? '#e5dada' : '#705b5c' },
-      xaxis: axis(xLabel, s.xScale, xRange, s.xReverse, s.xTickAngle), yaxis: axis(yLabel, s.yScale, yRange, s.yReverse, s.yTickAngle),
+      xaxis: axis(xLabel, categoryX || categoricalBars && s.barOrientation === 'v' ? 'category' : s.xScale, xRange, s.xReverse, s.xTickAngle), yaxis: axis(yLabel, categoricalBars && s.barOrientation === 'h' || categoryX && horizontal ? 'category' : s.yScale, yRange, s.yReverse, s.yTickAngle),
       ...(s.type === 'surface' ? { scene: { xaxis: axis(xLabel, s.xScale, xRange, s.xReverse, s.xTickAngle), yaxis: axis(yLabel, s.yScale, yRange, s.yReverse, s.yTickAngle), zaxis: axis(s.zLabel || plot.ySymbol, s.zScale, zRange, s.zReverse) } } : {}),
       showlegend: s.showLegend, barmode: s.barMode, bargap: s.barGap,
       uirevision: `${plot.id}:${s.type}:${s.xScale}:${s.yScale}:${s.zScale}:${s.xMin}:${s.xMax}:${s.yMin}:${s.yMax}:${s.zMin}:${s.zMax}:${s.xReverse}:${s.yReverse}:${s.zReverse}`,

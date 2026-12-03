@@ -1,5 +1,5 @@
 import type { MathNode } from 'mathjs'
-import type { VariableBlock } from '../types/workspace'
+import type { CellValue, VariableBlock } from '../types/workspace'
 import { inferShape } from './shapes'
 import { math, spreadsheetFunctionName, spreadsheetFunctions } from './spreadsheetFunctions'
 
@@ -39,30 +39,32 @@ export function getFormulaSymbols(formula: string): string[] {
   return [...symbols]
 }
 
-function toMathValue(block: VariableBlock): number | number[] | number[][] {
+function toMathValue(block: VariableBlock): CellValue | CellValue[] | CellValue[][] {
   if (block.shape.type === 'scalar') return block.data[0]?.[0] ?? 0
   if (block.shape.type === 'vector') {
+    if (block.shape.orientation === 'row') return [block.data[0] ?? []]
     const values = block.data.map((row) => row[0] ?? 0)
-    return block.shape.orientation === 'row' ? [values] : values
+    return values
   }
   return block.data
 }
 
-function toRows(value: unknown): number[][] {
-  if (typeof value === 'number') return [[value]]
+function toRows(value: unknown): CellValue[][] {
+  if (typeof value === 'number' || typeof value === 'string') return [[value]]
   const array = Array.isArray(value) ? value : (value as { toArray?: () => unknown[] })?.toArray?.()
-  if (!Array.isArray(array)) throw new Error('Formula must return numeric data.')
+  if (!Array.isArray(array)) throw new Error('Formula must return numeric or string data.')
   if (array.length === 0) return []
-  if (array.every((item) => typeof item === 'number')) {
-    return (array as number[]).map((item) => [item])
+  const valid = (item: unknown) => typeof item === 'string' || typeof item === 'number' && Number.isFinite(item)
+  if (array.every(valid)) {
+    return (array as CellValue[]).map((item) => [item])
   }
   if (array.every((item) => Array.isArray(item))) {
-    return (array as unknown[][]).map((row) => {
-      if (!row.every((item) => typeof item === 'number')) {
-        throw new Error('Formula returned non-numeric data.')
-      }
-      return row as number[]
-    })
+    const rows = array as unknown[][]
+    const width = rows[0]?.length ?? 0
+    if (rows.some((row) => row.length !== width || !row.every(valid))) {
+      throw new Error('Formula returned non-numeric or non-string data, or inconsistent dimensions.')
+    }
+    return rows as CellValue[][]
   }
   throw new Error('Formula returned inconsistent dimensions.')
 }
@@ -76,7 +78,7 @@ export function evaluateFormula(
     scope[symbol] = toMathValue(block)
   }
   const data = toRows(parseFormula(formula).evaluate(scope))
-  if (data.some((row) => row.some((value) => !Number.isFinite(value)))) {
+  if (data.some((row) => row.some((value) => typeof value === 'number' && !Number.isFinite(value)))) {
     throw new Error('Formula produced a non-finite value.')
   }
   return { data, shape: inferShape(data) }

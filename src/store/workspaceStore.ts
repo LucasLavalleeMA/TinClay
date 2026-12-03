@@ -1,7 +1,7 @@
 import { create } from 'zustand'
 import { immer } from 'zustand/middleware/immer'
 import { temporal } from 'zundo'
-import type { CellFormat, GridRange, PlotBlock, VariableBlock, Workspace } from '../types/workspace'
+import type { CellFormat, CellValue, CsvImportSource, GridRange, PlotBlock, VariableBlock, Workspace } from '../types/workspace'
 import { recalculateWorkspace } from '../engine/dag'
 import { isValidSymbol, renameFormulaSymbol } from '../engine/evaluator'
 import { inferShape } from '../engine/shapes'
@@ -13,8 +13,11 @@ import { createDefaultWorkspace } from '../engine/workspace'
 
 interface WorkspaceState extends Workspace {
   setFormula: (symbol: string, formula: string) => void
-  editValue: (symbol: string, row: number, col: number, value: number) => void
-  editValues: (symbol: string, row: number, col: number, values: number[][]) => void
+  editValue: (symbol: string, row: number, col: number, value: CellValue) => void
+  editValues: (symbol: string, row: number, col: number, values: CellValue[][]) => void
+  linkCsvSource: (symbol: string, source: CsvImportSource) => void
+  pasteValuesAt: (row: number, col: number, values: CellValue[][]) => void
+  extendScalarAt: (row: number, col: number, value: number) => boolean
   resizeBlock: (symbol: string, rows: number, cols: number) => void
   removeVectorEnd: (symbol: string) => void
   clearSelection: (cells: CellAddress[], ranges?: GridRange[]) => void
@@ -89,8 +92,8 @@ function sizes(blocks: Record<string, VariableBlock>): Record<string, { rows: nu
   }]))
 }
 
-function sequenceStep(values: number[], present: boolean[]): number | undefined {
-  if (values.length < 2 || present.some((value) => !value)) return undefined
+function sequenceStep(values: CellValue[], present: boolean[]): number | undefined {
+  if (values.length < 2 || present.some((value) => !value) || !values.every((value): value is number => typeof value === 'number')) return undefined
   const step = values[1] - values[0]
   if (!Number.isFinite(step)) return undefined
   return values.every((value, index) => {
@@ -101,16 +104,16 @@ function sequenceStep(values: number[], present: boolean[]): number | undefined 
   }) ? step : undefined
 }
 
-function resizeData(block: VariableBlock, rows: number, cols: number): number[][] {
+function resizeData(block: VariableBlock, rows: number, cols: number): CellValue[][] {
   const missing = new Set(block.emptyCells?.map(([row, col]) => `${row},${col}`))
   const data = block.data.slice(0, rows).map((row) => row.slice(0, cols))
   const present = data.map((row, r) => row.map((_, c) => !block.unfilled && !missing.has(`${r},${c}`)))
-  const extend = (values: number[], available: boolean[], length: number) => {
+  const extend = (values: CellValue[], available: boolean[], length: number) => {
     const step = sequenceStep(values, available)
     const last = values[values.length - 1]
     const originalLength = values.length
     while (values.length < length) {
-      const value = step === undefined ? 0 : last + step * (values.length - originalLength + 1)
+      const value = step === undefined || typeof last !== 'number' ? 0 : last + step * (values.length - originalLength + 1)
       if (!Number.isFinite(value)) throw new Error('Expanding the sequence would produce a non-finite value.')
       values.push(value)
       available.push(step !== undefined)
@@ -123,14 +126,15 @@ function resizeData(block: VariableBlock, rows: number, cols: number): number[][
   return Array.from({ length: rows }, (_, r) => columns.map((column) => column[r]))
 }
 
-function writeValues(blocks: Record<string, VariableBlock>, symbol: string, row: number, col: number, values: number[][], formats?: Record<string, CellFormat>): Record<string, VariableBlock> {
-  const block = blocks[symbol]
-  if (!block) throw new Error('Variable not found.')
+function validateValues(row: number, col: number, values: CellValue[][]): void {
   if (!Number.isSafeInteger(row) || !Number.isSafeInteger(col) || row < 0 || col < 0 ||
-      !values.length || !values[0].length || values.some((items) => items.length !== values[0].length || items.some((value) => !Number.isFinite(value)))) {
-    throw new Error('Enter a rectangular selection of finite numbers.')
+      !values.length || !values[0].length || values.some((items) => items.length !== values[0].length || items.some((value) =>
+        typeof value !== 'string' && (typeof value !== 'number' || !Number.isFinite(value))))) {
+    throw new Error('Enter a rectangular selection of text or finite numbers.')
   }
-  const before = sizes(blocks)
+}
+
+function applyValues(block: VariableBlock, row: number, col: number, values: CellValue[][]): void {
   const wasColumnVector = block.shape.type === 'vector' && block.shape.orientation === 'col'
   if (block.unfilled) {
     block.emptyCells = block.data.flatMap((items, r) => items.map((_, c): [number, number] => [r, c]))
@@ -141,13 +145,28 @@ function writeValues(blocks: Record<string, VariableBlock>, symbol: string, row:
   const width = Math.max(block.data[0]?.length ?? 0, col + values[0].length)
   while (block.data.length < row + values.length) block.data.push(Array.from({ length: width }, () => 0))
   for (const items of block.data) while (items.length < width) items.push(0)
-  values.forEach((items, r) => items.forEach((value, c) => { block.data[row + r][col + c] = value }))
   block.emptyCells = block.emptyCells?.filter(([r, c]) =>
     r < row || r >= row + values.length || c < col || c >= col + values[0].length)
+  values.forEach((items, r) => items.forEach((value, c) => {
+    block.data[row + r][col + c] = value === '' ? 0 : value
+    if (value === '') (block.emptyCells ??= []).push([row + r, col + c])
+  }))
   if (!block.emptyCells?.length) delete block.emptyCells
+  else if (block.emptyCells.length === block.data.length * width) {
+    block.unfilled = true
+    delete block.emptyCells
+  }
   block.shape = wasColumnVector && block.data.length === 1 && width === 1
     ? { type: 'vector', length: 1, orientation: 'col' }
     : inferShape(block.data)
+}
+
+function writeValues(blocks: Record<string, VariableBlock>, symbol: string, row: number, col: number, values: CellValue[][], formats?: Record<string, CellFormat>): Record<string, VariableBlock> {
+  const block = blocks[symbol]
+  if (!block) throw new Error('Variable not found.')
+  validateValues(row, col, values)
+  const before = sizes(blocks)
+  applyValues(block, row, col, values)
   return recalculateWithGrowth(blocks, before, formats)
 }
 
@@ -168,10 +187,34 @@ function moveSelectedBlocks(state: Workspace, symbols: string[], rowDelta: numbe
   for (const block of selected) block.anchor = { row: block.anchor.row + rowDelta, col: block.anchor.col + colDelta }
 }
 
+function swapBlocks(state: Workspace, first: VariableBlock, second: VariableBlock): void {
+  const firstAnchor = { ...first.anchor }
+  const secondAnchor = { ...second.anchor }
+  const movedFirst = { ...first, anchor: secondAnchor }
+  const movedSecond = { ...second, anchor: firstAnchor }
+  const others = Object.fromEntries(Object.entries(state.blocks).filter(([symbol]) => symbol !== first.symbol && symbol !== second.symbol))
+  // Ghost cells are optional append affordances, not occupied block cells.
+  const occupied = new Set(Object.values(others).flatMap((block) => blockCells(block).map((cell) => `${cell.col},${cell.row}`)))
+  for (const cell of [...blockCells(movedFirst), ...blockCells(movedSecond)]) {
+    const key = `${cell.col},${cell.row}`
+    if (cell.row < 0 || cell.col < 0 || occupied.has(key)) {
+      throw new Error(`Cannot swap "${first.displayName}" and "${second.displayName}": the variables would overlap another block or lie outside the grid.`)
+    }
+    occupied.add(key)
+  }
+  if (state.cellFormats) moveCellFormats(state.cellFormats, [
+    { block: first, rowDelta: secondAnchor.row - firstAnchor.row, colDelta: secondAnchor.col - firstAnchor.col },
+    { block: second, rowDelta: firstAnchor.row - secondAnchor.row, colDelta: firstAnchor.col - secondAnchor.col },
+  ])
+  first.anchor = secondAnchor
+  second.anchor = firstAnchor
+}
+
 export const useWorkspaceStore = create<WorkspaceState>()(
   temporal(
     immer((set) => ({
       ...createDefaultWorkspace(),
+      editorComments: undefined,
       setFormula: (symbol, formula) =>
         set((state) => {
           const block = state.blocks[symbol]
@@ -181,6 +224,7 @@ export const useWorkspaceStore = create<WorkspaceState>()(
           block.mode = 'derived'
           delete block.unfilled
           delete block.emptyCells
+          delete block.importSource
           block.formula = formula.trim()
           state.blocks = recalculateWithGrowth(state.blocks, before, state.cellFormats)
         }),
@@ -188,6 +232,76 @@ export const useWorkspaceStore = create<WorkspaceState>()(
         set((state) => { state.blocks = writeValues(state.blocks, symbol, row, col, [[value]], state.cellFormats) }),
       editValues: (symbol, row, col, values) =>
         set((state) => { state.blocks = writeValues(state.blocks, symbol, row, col, values, state.cellFormats) }),
+      linkCsvSource: (symbol, source) =>
+        set((state) => {
+          const block = state.blocks[symbol]
+          if (!block || block.mode !== 'root') throw new Error('Select a root variable to link to a CSV column.')
+          if (!source.reference || !source.name || !Number.isSafeInteger(source.column) || source.column < 0 ||
+              !source.originalData.length || source.originalData.some((row) => row.length !== 1 ||
+                row.some((value) => typeof value !== 'string' && (typeof value !== 'number' || !Number.isFinite(value))))) {
+            throw new Error('The CSV source is invalid.')
+          }
+          block.importSource = { ...source, originalData: source.originalData.map((row) => [...row]), originalEmptyCells: source.originalEmptyCells?.map(([row, col]) => [row, col]) }
+        }),
+      pasteValuesAt: (row, col, values) =>
+        set((state) => {
+          validateValues(row, col, values)
+          const index = spatialIndex(state.blocks)
+          const first = index.get(`${col},${row}`)
+          if (!first || first.role === 'label') throw new Error('Paste must start in a variable value cell.')
+          const destinations = values.flatMap((items, r) => items.map((value, c) => ({
+            address: index.get(`${col + c},${row + r}`), value,
+          })))
+          const crossesBlocks = destinations.some(({ address }) => address && address.symbol !== first.symbol)
+          if (!crossesBlocks) {
+            if (destinations.some(({ address }) => address?.role === 'label')) throw new Error('Cannot paste over a variable name.')
+            state.blocks = writeValues(state.blocks, first.symbol, first.row, first.col, values, state.cellFormats)
+            return
+          }
+          if (destinations.some(({ address }) => !address || address.role !== 'value')) {
+            throw new Error('Pasting across variables requires existing value cells throughout the selection; names, empty cells and append cells are not allowed.')
+          }
+          const before = sizes(state.blocks)
+          const bySymbol = new Map<string, Array<{ address: CellAddress; value: CellValue }>>()
+          for (const { address, value } of destinations) {
+            const target = address!
+            const cells = bySymbol.get(target.symbol) ?? []
+            cells.push({ address: target, value })
+            bySymbol.set(target.symbol, cells)
+          }
+          for (const [symbol, cells] of bySymbol) {
+            const block = state.blocks[symbol]
+            const missing = new Set((block.unfilled
+              ? block.data.flatMap((items, r) => items.map((_, c) => `${r},${c}`))
+              : block.emptyCells?.map(([r, c]) => `${r},${c}`)) ?? [])
+            block.mode = 'root'
+            block.formula = ''
+            delete block.unfilled
+            for (const { address, value } of cells) {
+              const key = `${address.row},${address.col}`
+              block.data[address.row][address.col] = value === '' ? 0 : value
+              if (value === '') missing.add(key)
+              else missing.delete(key)
+            }
+            if (missing.size === block.data.length * block.data[0].length) {
+              block.unfilled = true
+              delete block.emptyCells
+            } else if (missing.size) {
+              block.emptyCells = Array.from(missing, (key) => key.split(',').map(Number) as [number, number])
+            } else delete block.emptyCells
+          }
+          state.blocks = recalculateWithGrowth(state.blocks, before, state.cellFormats)
+        }),
+      extendScalarAt: (row, col, value) => {
+        const state = useWorkspaceStore.getState()
+        if (!Number.isSafeInteger(row) || !Number.isSafeInteger(col) || row < 1 || col < 0 || !Number.isFinite(value)) return false
+        const index = spatialIndex(state.blocks)
+        if (index.has(`${col},${row}`)) return false
+        const above = index.get(`${col},${row - 1}`)
+        if (above?.role !== 'value' || state.blocks[above.symbol]?.shape.type !== 'scalar') return false
+        set((draft) => { draft.blocks = writeValues(draft.blocks, above.symbol, 1, 0, [[value]], draft.cellFormats) })
+        return true
+      },
       resizeBlock: (symbol, rows, cols) =>
         set((state) => {
           const block = state.blocks[symbol]
@@ -222,11 +336,11 @@ export const useWorkspaceStore = create<WorkspaceState>()(
           const removed = new Set(cells.filter((cell) => cell.role === 'label').map((cell) => cell.symbol))
           const selectedCells = new Set(cells.map((cell) => `${cell.symbol}:${cell.role}:${cell.row}:${cell.col}`))
           const clearedKeys = new Set<string>()
-          const touched = new Set(cells.map((cell) => cell.symbol))
+          const touched = new Set(cells.filter((cell) => cell.role === 'value' || cell.role === 'ghost').map((cell) => cell.symbol))
           for (const [key, address] of spatialIndex(state.blocks)) {
             const [col, row] = key.split(',').map(Number)
             const inRange = ranges.some((range) => col >= range.x && col < range.x + range.width && row >= range.y && row < range.y + range.height)
-            if (inRange) touched.add(address.symbol)
+            if (inRange && address.role !== 'label') touched.add(address.symbol)
             if (removed.has(address.symbol) && address.role !== 'ghost' || selectedCells.has(`${address.symbol}:${address.role}:${address.row}:${address.col}`)) clearedKeys.add(key)
           }
           for (const [key] of Object.entries(state.cellFormats ?? {})) {
@@ -290,7 +404,19 @@ export const useWorkspaceStore = create<WorkspaceState>()(
           moveSelectedBlocks(state, [symbol], anchor.row - block.anchor.row, anchor.col - block.anchor.col)
         }),
       moveBlocks: (symbols, rowDelta, colDelta) =>
-        set((state) => { moveSelectedBlocks(state, symbols, rowDelta, colDelta) }),
+        set((state) => {
+          if (symbols.length === 1 && Number.isSafeInteger(rowDelta) && Number.isSafeInteger(colDelta)) {
+            const block = state.blocks[symbols[0]]
+            if (block && block.labelPlacement !== 'none' && (rowDelta || colDelta)) {
+              const target = spatialIndex(state.blocks).get(`${block.anchor.col + colDelta},${block.anchor.row + rowDelta}`)
+              if (target?.role === 'label' && target.symbol !== block.symbol) {
+                swapBlocks(state, block, state.blocks[target.symbol])
+                return
+              }
+            }
+          }
+          moveSelectedBlocks(state, symbols, rowDelta, colDelta)
+        }),
       formatCells: (ranges, patch, border, clear) =>
         set((state) => {
           validateFormatRanges(ranges)
@@ -302,7 +428,7 @@ export const useWorkspaceStore = create<WorkspaceState>()(
             const symbols = new Set<string>()
             for (const [key, address] of index) {
               const [col, row] = key.split(',').map(Number)
-              if (ranges.some((range) => col >= range.x && col < range.x + range.width && row >= range.y && row < range.y + range.height)) symbols.add(address.symbol)
+              if (address.role !== 'label' && ranges.some((range) => col >= range.x && col < range.x + range.width && row >= range.y && row < range.y + range.height)) symbols.add(address.symbol)
             }
             for (const symbol of symbols) {
               const block = state.blocks[symbol]
@@ -310,6 +436,7 @@ export const useWorkspaceStore = create<WorkspaceState>()(
               else block.format.alignment = patch.alignment
               if (!clear) {
                 for (const cell of blockCells(block, true)) {
+                  if (cell.address.role === 'label') continue
                   const key = `${cell.col},${cell.row}`
                   const format = state.cellFormats[key]
                   if (index.get(key)?.symbol !== symbol || !format?.alignment) continue
@@ -368,7 +495,7 @@ export const useWorkspaceStore = create<WorkspaceState>()(
       }),
       removePlot: (id) => set((state) => { state.plots = state.plots.filter((plot) => plot.id !== id) }),
       replaceWorkspace: (workspace) =>
-        set(() => ({ ...workspace, plots: workspace.plots ?? [], cellFormats: workspace.cellFormats ?? {}, columnWidths: workspace.columnWidths ?? {}, blocks: recalculateWorkspace(workspace.blocks) })),
+        set(() => ({ ...workspace, editorComments: workspace.editorComments, plots: workspace.plots ?? [], cellFormats: workspace.cellFormats ?? {}, columnWidths: workspace.columnWidths ?? {}, blocks: recalculateWorkspace(workspace.blocks) })),
     })),
     { equality: (past, current) => past === current },
   ),

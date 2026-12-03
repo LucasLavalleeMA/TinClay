@@ -5,8 +5,24 @@ import { useWorkspaceStore } from './workspaceStore'
 
 describe('workspace layout updates', () => {
   beforeEach(() => {
-    useWorkspaceStore.setState(createDefaultWorkspace())
+    useWorkspaceStore.setState({ ...createDefaultWorkspace(), editorComments: undefined })
     useWorkspaceStore.temporal.getState().clear()
+  })
+
+  it('keeps CSV linking and editor comments in undoable workspace state', () => {
+    const state = useWorkspaceStore.getState()
+    state.linkCsvSource('m', { reference: 'session:data', name: 'data.csv', column: 0, originalData: [[3]], originalEmptyCells: [] })
+    expect(useWorkspaceStore.getState().blocks.m.importSource?.name).toBe('data.csv')
+    useWorkspaceStore.temporal.getState().undo()
+    expect(useWorkspaceStore.getState().blocks.m.importSource).toBeUndefined()
+    useWorkspaceStore.temporal.getState().redo()
+    const current = useWorkspaceStore.getState()
+    current.replaceWorkspace({ blocks: current.blocks, plots: current.plots, activeFormulaSymbol: current.activeFormulaSymbol, cellFormats: current.cellFormats, columnWidths: current.columnWidths, editorComments: ['% note'] })
+    expect(useWorkspaceStore.getState().editorComments).toEqual(['% note'])
+    useWorkspaceStore.temporal.getState().undo()
+    expect(useWorkspaceStore.getState().editorComments).toBeUndefined()
+    useWorkspaceStore.getState().setFormula('m', '4')
+    expect(useWorkspaceStore.getState().blocks.m.importSource).toBeUndefined()
   })
 
   it('undoes plot settings and series changes', () => {
@@ -42,12 +58,32 @@ describe('workspace layout updates', () => {
 
   it('aligns multiple selected variables and keeps empty-cell alignment independent', () => {
     const { formatCells } = useWorkspaceStore.getState()
-    formatCells([{ x: 1, y: 1, width: 2, height: 1 }, { x: 8, y: 8, width: 1, height: 1 }], { alignment: 'right' })
+    formatCells([{ x: 1, y: 2, width: 2, height: 1 }, { x: 8, y: 8, width: 1, height: 1 }], { alignment: 'right' })
     const state = useWorkspaceStore.getState()
     expect(state.blocks.Trials.format.alignment).toBe('right')
     expect(state.blocks.v.format.alignment).toBe('right')
     expect(state.blocks.KE.format.alignment).toBeUndefined()
     expect(state.cellFormats?.['8,8'].alignment).toBe('right')
+  })
+
+  it('keeps label and data alignment independent when formatting and clearing', () => {
+    const { formatCells } = useWorkspaceStore.getState()
+    const head = [{ x: 2, y: 1, width: 1, height: 1 }]
+    const data = [{ x: 2, y: 2, width: 1, height: 1 }]
+    formatCells(head, { alignment: 'left', bold: true })
+    formatCells(data, { alignment: 'right' })
+    let state = useWorkspaceStore.getState()
+    expect(state.cellFormats?.['2,1']).toEqual({ alignment: 'left', bold: true })
+    expect(state.blocks.v.format.alignment).toBe('right')
+    formatCells(head, {}, undefined, true)
+    state = useWorkspaceStore.getState()
+    expect(state.blocks.v.format.alignment).toBe('right')
+    expect(state.cellFormats?.['2,1']).toBeUndefined()
+    useWorkspaceStore.temporal.getState().undo()
+    formatCells(data, {}, undefined, true)
+    state = useWorkspaceStore.getState()
+    expect(state.blocks.v.format.alignment).toBeUndefined()
+    expect(state.cellFormats?.['2,1']?.alignment).toBe('left')
   })
 
   it('applies a banded table style to the selection in one undoable step', () => {
@@ -97,6 +133,69 @@ describe('workspace layout updates', () => {
     expect(useWorkspaceStore.getState().blocks.v.anchor).toEqual({ row: 12, col: 7 })
     expect(useWorkspaceStore.getState().blocks.KE.formula).toBe(formula)
     expect(() => moveBlock('v', { row: 1, col: 1 })).toThrow(/overlaps/)
+  })
+
+  it('swaps labels on single-block drags, moving formats atomically with undo and redo', () => {
+    const { formatCells, moveBlocks } = useWorkspaceStore.getState()
+    formatCells([{ x: 1, y: 1, width: 1, height: 1 }], { bold: true, alignment: 'left' })
+    formatCells([{ x: 2, y: 1, width: 1, height: 1 }], { italic: true, alignment: 'right' })
+    useWorkspaceStore.temporal.getState().clear()
+    moveBlocks(['Trials'], 0, 1)
+    let state = useWorkspaceStore.getState()
+    expect(state.blocks.Trials.anchor).toEqual({ row: 1, col: 2 })
+    expect(state.blocks.v.anchor).toEqual({ row: 1, col: 1 })
+    expect(state.cellFormats?.['2,1']).toEqual({ bold: true, alignment: 'left' })
+    expect(state.cellFormats?.['1,1']).toEqual({ italic: true, alignment: 'right' })
+    expect(state.blocks.KE.formula).toBe('0.5 .* m .* v.^2')
+    expect(useWorkspaceStore.temporal.getState().pastStates).toHaveLength(1)
+    useWorkspaceStore.temporal.getState().undo()
+    state = useWorkspaceStore.getState()
+    expect(state.blocks.Trials.anchor.col).toBe(1)
+    expect(state.cellFormats?.['1,1']?.bold).toBe(true)
+    useWorkspaceStore.temporal.getState().redo()
+    expect(useWorkspaceStore.getState().blocks.Trials.anchor.col).toBe(2)
+  })
+
+  it('rejects swaps when either relocated block collides, without changing history or formats', () => {
+    const { addBlocks, moveBlocks, formatCells } = useWorkspaceStore.getState()
+    addBlocks([
+      createBlock({ displayName: 'Wide', symbol: 'Wide', mode: 'root', anchor: { row: 25, col: 0 }, data: [[1, 2]] }),
+      createBlock({ displayName: 'Small', symbol: 'Small', mode: 'root', anchor: { row: 25, col: 4 } }),
+      createBlock({ displayName: 'Obstacle', symbol: 'Obstacle', mode: 'root', anchor: { row: 26, col: 5 }, labelPlacement: 'none' }),
+    ])
+    formatCells([{ x: 0, y: 25, width: 1, height: 1 }], { bold: true })
+    const before = useWorkspaceStore.getState()
+    const history = useWorkspaceStore.temporal.getState().pastStates.length
+    expect(() => moveBlocks(['Wide'], 0, 4)).toThrow(/Cannot swap.*Wide.*Small.*overlap/)
+    expect(useWorkspaceStore.getState().blocks).toBe(before.blocks)
+    expect(useWorkspaceStore.getState().cellFormats).toBe(before.cellFormats)
+    expect(useWorkspaceStore.temporal.getState().pastStates).toHaveLength(history)
+  })
+
+  it('extends a scalar only from an empty cell directly below its value', () => {
+    const { extendScalarAt, addBlocks } = useWorkspaceStore.getState()
+    addBlocks([
+      createBlock({ displayName: 'Result', symbol: 'Result', mode: 'derived', formula: 'm * 2', anchor: { row: 25, col: 0 } }),
+      createBlock({ displayName: 'Blank', symbol: 'Blank', mode: 'root', unfilled: true, labelPlacement: 'left', anchor: { row: 30, col: 0 } }),
+    ])
+    useWorkspaceStore.temporal.getState().clear()
+    expect(extendScalarAt(9, 2, 4)).toBe(true)
+    let state = useWorkspaceStore.getState()
+    expect(state.blocks.m.data).toEqual([[3], [4]])
+    expect(state.blocks.m.shape).toEqual({ type: 'vector', orientation: 'col', length: 2 })
+    expect(state.blocks.Result.data).toEqual([[6], [8]])
+    expect(useWorkspaceStore.temporal.getState().pastStates).toHaveLength(1)
+    useWorkspaceStore.temporal.getState().undo()
+    expect(useWorkspaceStore.getState().blocks.m.data).toEqual([[3]])
+    useWorkspaceStore.temporal.getState().redo()
+    expect(useWorkspaceStore.getState().blocks.m.data).toEqual([[3], [4]])
+    expect(extendScalarAt(31, 1, 7)).toBe(true)
+    state = useWorkspaceStore.getState()
+    expect(state.blocks.Blank.data).toEqual([[0], [7]])
+    expect(state.blocks.Blank.emptyCells).toEqual([[0, 0]])
+    expect(extendScalarAt(32, 1, 8)).toBe(false)
+    expect(extendScalarAt(9, 1, 9)).toBe(false)
+    expect(extendScalarAt(1, 2, 9)).toBe(false)
   })
 
   it('renames references and plot bindings while preserving calculations', () => {
@@ -259,6 +358,76 @@ describe('workspace layout updates', () => {
     expect(useWorkspaceStore.getState().blocks.KE.data[0][0]).toBe(150)
     useWorkspaceStore.temporal.getState().redo()
     expect(useWorkspaceStore.getState().blocks.v.data.slice(0, 3)).toEqual([[11], [22], [33]])
+  })
+
+  it('pastes across adjacent variable values atomically, retaining layout and recalculating dependents', () => {
+    const { pasteValuesAt } = useWorkspaceStore.getState()
+    pasteValuesAt(2, 1, [[7, 11], ['', 'text']])
+    let state = useWorkspaceStore.getState()
+    expect(state.blocks.Trials.data.slice(0, 2)).toEqual([[7], [0]])
+    expect(state.blocks.Trials.emptyCells).toEqual([[1, 0]])
+    expect(state.blocks.v.data.slice(0, 2)).toEqual([[11], ['text']])
+    expect(state.blocks.v.anchor).toEqual({ row: 1, col: 2 })
+    expect(state.blocks.Trials.anchor).toEqual({ row: 1, col: 1 })
+    expect(state.blocks.KE.error).toBeTruthy()
+    expect(useWorkspaceStore.temporal.getState().pastStates).toHaveLength(1)
+    useWorkspaceStore.temporal.getState().undo()
+    state = useWorkspaceStore.getState()
+    expect(state.blocks.Trials.data.slice(0, 2)).toEqual([[1], [2]])
+    expect(state.blocks.v.data.slice(0, 2)).toEqual([[10], [20]])
+    expect(state.blocks.KE.data[0][0]).toBe(150)
+    useWorkspaceStore.temporal.getState().redo()
+    expect(useWorkspaceStore.getState().blocks.v.data[1][0]).toBe('text')
+  })
+
+  it('rejects multi-variable pastes containing names, empty cells or append cells without mutation', () => {
+    const { pasteValuesAt, addBlocks } = useWorkspaceStore.getState()
+    addBlocks([createBlock({ displayName: 'NameTarget', symbol: 'NameTarget', mode: 'root', anchor: { row: 2, col: 4 } })])
+    useWorkspaceStore.temporal.getState().clear()
+    const before = useWorkspaceStore.getState()
+    expect(() => pasteValuesAt(2, 2, [[1, 2, 3]])).toThrow(/names, empty cells and append cells/)
+    expect(() => pasteValuesAt(2, 1, Array.from({ length: 6 }, () => [1, 2]))).toThrow(/append cells/)
+    expect(() => pasteValuesAt(2, 1, [[1, 2, 3, 4, 5]])).toThrow(/empty cells/)
+    expect(useWorkspaceStore.getState().blocks).toBe(before.blocks)
+    expect(useWorkspaceStore.temporal.getState().pastStates).toHaveLength(0)
+  })
+
+  it('keeps single-variable rectangular paste and growth semantics', () => {
+    useWorkspaceStore.getState().pasteValuesAt(6, 2, [[55], [66]])
+    const state = useWorkspaceStore.getState()
+    expect(state.blocks.v.data.slice(4)).toEqual([[55], [66]])
+    expect(state.blocks.v.shape).toEqual({ type: 'vector', orientation: 'col', length: 6 })
+    expect(state.blocks.KE.data[5][0]).toBe(6534)
+    useWorkspaceStore.temporal.getState().undo()
+    expect(useWorkspaceStore.getState().blocks.v.data).toHaveLength(5)
+  })
+
+  it('writes mixed text, numeric and blank cells atomically and preserves them through resize', () => {
+    const { editValues, resizeBlock } = useWorkspaceStore.getState()
+    editValues('v', 0, 0, [['hello', 2], ['', 'world']])
+    let block = useWorkspaceStore.getState().blocks.v
+    expect(block.data.slice(0, 2)).toEqual([['hello', 2], [0, 'world']])
+    expect(block.emptyCells).toEqual([[1, 0]])
+    expect(useWorkspaceStore.getState().blocks.KE.error).toBeTruthy()
+    useWorkspaceStore.temporal.getState().undo()
+    expect(useWorkspaceStore.getState().blocks.v.data[0]).toEqual([10])
+    useWorkspaceStore.temporal.getState().redo()
+    resizeBlock('v', 6, 2)
+    block = useWorkspaceStore.getState().blocks.v
+    expect(block.data[0]).toEqual(['hello', 2])
+    expect(block.data[5]).toEqual([0, 0])
+    expect(block.emptyCells).toEqual([[1, 0]])
+  })
+
+  it('tracks a completely blank paste as unfilled and refills it correctly', () => {
+    const { editValues, editValue } = useWorkspaceStore.getState()
+    editValues('m', 0, 0, [['']])
+    expect(useWorkspaceStore.getState().blocks.m.unfilled).toBe(true)
+    editValue('m', 0, 0, 'text')
+    const block = useWorkspaceStore.getState().blocks.m
+    expect(block.data).toEqual([['text']])
+    expect(block.unfilled).toBeUndefined()
+    expect(block.emptyCells).toBeUndefined()
   })
 
   it('clears selected values without treating them as zero and restores them on refill', () => {

@@ -3,6 +3,16 @@ export type TensorShape =
   | { type: 'vector'; length: number; orientation: 'col' | 'row' }
   | { type: 'matrix'; rows: number; cols: number }
 
+export type CellValue = number | string
+
+export interface CsvImportSource {
+  reference: string
+  name: string
+  column: number
+  originalData: CellValue[][]
+  originalEmptyCells?: Array<[row: number, col: number]>
+}
+
 export interface NumberFormatConfig {
   style: 'general' | 'number' | 'percent' | 'scientific'
   decimals: number
@@ -20,9 +30,10 @@ export interface VariableBlock {
   anchor: { row: number; col: number }
   labelPlacement: 'above' | 'left' | 'none'
   shape: TensorShape
-  data: number[][]
+  data: CellValue[][]
   unfilled?: boolean
   emptyCells?: Array<[row: number, col: number]>
+  importSource?: CsvImportSource
   format: NumberFormatConfig
   error?: string
 }
@@ -120,4 +131,5 @@ export interface Workspace {
   plots: PlotBlock[]
   cellFormats?: Record<string, CellFormat>
   columnWidths?: Record<string, number>
+  editorComments?: string[]
 }

@@ -1,6 +1,6 @@
-import type { VariableBlock } from '../types/workspace'
+import type { CellValue, VariableBlock } from '../types/workspace'
 
-export function inferShape(data: number[][]): VariableBlock['shape'] {
+export function inferShape(data: CellValue[][]): VariableBlock['shape'] {
   if (data.length === 1 && data[0]?.length === 1) return { type: 'scalar' }
   if (data.every((row) => row.length === 1)) {
     return { type: 'vector', length: data.length, orientation: 'col' }

@@ -1,11 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useStore } from 'zustand'
 import { CompactSelection, type GridSelection, type Item } from '@glideapps/glide-data-grid'
-import { AlignCenter, AlignLeft, AlignRight, ArrowLeft, ArrowRight, Bold, ChartNoAxesCombined, CircleAlert, Eraser, FileDown, FileUp, FolderOpen, Home, Italic, PaintBucket, Plus, Redo2, Save, SaveAll, Trash2, Underline, Undo2 } from 'lucide-react'
+import { AlignCenter, AlignLeft, AlignRight, ArrowLeft, ArrowRight, Bold, ChartNoAxesCombined, CircleAlert, CircleHelp, CodeXml, Eraser, FileDown, FileUp, FolderOpen, Home, Italic, PaintBucket, Plus, Redo2, Save, SaveAll, Trash2, Underline, Undo2 } from 'lucide-react'
 import { GridCanvas } from './components/GridCanvas'
 import { HomeView } from './components/HomeView'
+import { FunctionHelp } from './components/FunctionHelp'
+import { WorkspaceEditor } from './components/WorkspaceEditor'
 import { useFormulaSuggestions } from './components/FormulaSuggestions'
-import { exportCsv, importCsv, parseClipboard, toSymbol } from './engine/ioAdapter'
+import { parseCellValueInput, pasteIntoExisting, placementForNewValue } from './components/gridInteractions'
+import { exportCsv, importCsv, parseClipboardValues, toSymbol } from './engine/ioAdapter'
+import { chooseCsvFile, droppedCsvFile, type CsvFile } from './engine/csvSource'
+import { mathFunctionHelp, type FunctionHelp as FunctionHelpEntry } from './engine/functionHelp'
 import { isValidSymbol } from './engine/evaluator'
 import { selectionRanges, spatialIndex, type CellAddress } from './engine/spatial'
 import { forgetRecentWorkspace, isTauri, loadWorkspace, openRecentWorkspace, recentModified, revealWorkspace, saveWorkspace, startupWorkspace, type DocumentFile } from './engine/storageAdapter'
@@ -32,12 +37,12 @@ function nextVariableSymbol(blocks: Record<string, unknown>): string {
 }
 
 function currentWorkspace(): Workspace {
-  const { blocks, plots, activeFormulaSymbol, cellFormats, columnWidths } = useWorkspaceStore.getState()
-  return { blocks, plots, activeFormulaSymbol, cellFormats, columnWidths }
+  const { blocks, plots, activeFormulaSymbol, cellFormats, columnWidths, editorComments } = useWorkspaceStore.getState()
+  return { blocks, plots, activeFormulaSymbol, cellFormats, columnWidths, ...(editorComments === undefined ? {} : { editorComments }) }
 }
 
 function App() {
-  const { blocks, plots, cellFormats, columnWidths, setFormula, editValue, editValues, resizeBlock, clearSelection, updateFormat, addBlocks, moveBlocks, formatCells, formatTable, setColumnWidth, renameBlock, addPlot, updatePlot, removePlot, replaceWorkspace } = useWorkspaceStore()
+  const { blocks, plots, activeFormulaSymbol, cellFormats, columnWidths, editorComments, setFormula, editValue, pasteValuesAt, linkCsvSource, extendScalarAt, resizeBlock, clearSelection, updateFormat, addBlocks, moveBlocks, formatCells, formatTable, setColumnWidth, renameBlock, addPlot, updatePlot, removePlot, replaceWorkspace } = useWorkspaceStore()
   const canUndo = useStore(useWorkspaceStore.temporal, (state) => state.pastStates.length > 0)
   const canRedo = useStore(useWorkspaceStore.temporal, (state) => state.futureStates.length > 0)
   const [selectedCell, setSelectedCell] = useState<Item>([1, 1])
@@ -62,6 +67,9 @@ function App() {
   })
   const [notice, setNotice] = useState(initialRecent.error)
   const [noticeIsError, setNoticeIsError] = useState(Boolean(initialRecent.error))
+  const [helpEntries, setHelpEntries] = useState<FunctionHelpEntry[]>()
+  const [editorOpen, setEditorOpen] = useState(false)
+  const [editorDraftDirty, setEditorDraftDirty] = useState(false)
   const [home, setHome] = useState(true)
   const [startupPending, setStartupPending] = useState(isTauri)
   const [hasDocument, setHasDocument] = useState(false)
@@ -74,16 +82,20 @@ function App() {
   const [missingFile, setMissingFile] = useState<RecentFile>()
   const [borderStyle, setBorderStyle] = useState<NonNullable<CellFormat['borderStyle']>>('solid')
   const [borderColor, setBorderColor] = useState('#806e6e')
-  const csvInput = useRef<HTMLInputElement>(null)
   const formulaInput = useRef<HTMLInputElement>(null)
   const commitEntryRef = useRef<(() => boolean)>()
+  const commitEditorRef = useRef<(() => Promise<boolean>)>()
+  const editorWorkspace = useMemo((): Workspace => ({
+    blocks, plots, activeFormulaSymbol, cellFormats, columnWidths,
+    ...(editorComments === undefined ? {} : { editorComments }),
+  }), [blocks, plots, activeFormulaSymbol, cellFormats, columnWidths, editorComments])
   const addresses = useMemo(() => spatialIndex(blocks), [blocks])
   const address = addresses.get(`${selectedCell[0]},${selectedCell[1]}`)
   const selected = address ? blocks[address.symbol] : undefined
   const cellFormat = cellFormats?.[`${selectedCell[0]},${selectedCell[1]}`] ?? {}
-  const alignment = selected?.format.alignment ?? cellFormat.alignment ?? (address?.role === 'value' && !selected?.format.alignDecimal ? 'right' : undefined)
+  const alignment = (address?.role === 'label' ? cellFormat.alignment : selected?.format.alignment ?? cellFormat.alignment) ?? (address?.role === 'value' && !selected?.format.alignDecimal ? 'right' : undefined)
   const dark = themeMode === 'dark' || themeMode === 'system' && systemDark
-  const dirty = hasDocument && (unsavedTemplate || JSON.stringify(currentWorkspace()) !== savedSnapshot || Boolean(formulaDraft || nameDraft || symbolDraft || gridDraft))
+  const dirty = hasDocument && (unsavedTemplate || JSON.stringify(currentWorkspace()) !== savedSnapshot || editorDraftDirty || Boolean(formulaDraft || nameDraft || symbolDraft || gridDraft))
   useEffect(() => {
     const media = window.matchMedia('(prefers-color-scheme: dark)')
     const update = () => setSystemDark(media.matches)
@@ -136,6 +148,7 @@ function App() {
     setSelectedCell(item)
     setGridSelection({ current: { cell: item, range: { x: 0, y: 0, width: 1, height: 1 }, rangeStack: [] }, rows: CompactSelection.empty(), columns: CompactSelection.empty() })
     setFormulaDraft(undefined); setNameDraft(undefined); setSymbolDraft(undefined); setGridDraft(undefined)
+    setEditorDraftDirty(false)
     setGridVersion((version) => version + 1)
     setDocumentInfo({ name: file.name, path: file.path })
     setSavedSnapshot(JSON.stringify(currentWorkspace()))
@@ -183,8 +196,9 @@ function App() {
     setFormulaDraft(undefined)
     setNotice('')
   }
-  const createAtCell = (item: Item, text: string) => {
+  const createAtCell = (item: Item, text: string): Item => {
     const input = text.trim()
+    let nextCell: Item = [item[0], item[1] + 1]
     if (input.startsWith('=')) {
       const expression = input.slice(1).trim()
       if (!expression) throw new Error('Formula cannot be empty.')
@@ -199,17 +213,24 @@ function App() {
         const [, symbol, expression] = match
         if (!isValidSymbol(symbol)) throw new Error(`Invalid or reserved symbol: ${symbol}`)
         const numeric = expression.trim() !== '' && Number.isFinite(Number(expression))
+        if (numeric) nextCell = item
         addBlocks([createBlock({
           displayName: symbol, symbol, mode: numeric ? 'root' : 'derived',
           anchor: { row: item[1], col: item[0] },
           ...(numeric ? { data: [[Number(expression)]] } : { formula: expression.trim() }),
         })])
       } else if (input && Number.isFinite(Number(input))) {
-        const symbol = nextVariableSymbol(blocks)
-        addBlocks([createBlock({
-          displayName: symbol, symbol, mode: 'root', data: [[Number(input)]],
-          anchor: { row: item[1], col: item[0] },
-        })])
+        if (extendScalarAt(item[1], item[0], Number(input))) {
+          nextCell = [item[0], item[1] + 1]
+        } else {
+          const symbol = nextVariableSymbol(blocks)
+          const placement = placementForNewValue(item, spatialIndex(useWorkspaceStore.getState().blocks))
+          addBlocks([createBlock({
+            displayName: symbol, symbol, mode: 'root', data: [[Number(input)]],
+            anchor: placement.anchor, labelPlacement: placement.labelPlacement,
+          })])
+          nextCell = placement.labelCell
+        }
       } else {
         if (!/^[A-Za-z][A-Za-z0-9_ ]*$/.test(input)) throw new Error('Enter a variable name or an assignment, for example m = 3.')
         const symbol = toSymbol(input)
@@ -222,18 +243,30 @@ function App() {
     }
     setFormulaDraft(undefined)
     setNotice('')
+    return nextCell
   }
   const commitFormula = () => {
     try {
-      const input = formula.trim()
+      const rawInput = formula
+      const input = rawInput.trim()
       if (selected) {
-        if (input.startsWith('=') || selected.mode === 'derived' && input && !Number.isFinite(Number(input))) {
+        const editedValue = parseCellValueInput(rawInput)
+        const numeric = typeof editedValue === 'number'
+        if (input.startsWith('=') || selected.mode === 'derived' && input && !numeric) {
           setFormula(selected.symbol, input.startsWith('=') ? input.slice(1) : input)
         } else {
-          if (!input || !Number.isFinite(Number(input))) throw new Error('Enter a finite numeric value or a formula starting with =.')
-          editValue(selected.symbol, address?.row ?? 0, address?.col ?? 0, Number(input))
+          if (!input && selected.mode === 'derived') throw new Error('Formula cannot be empty.')
+          editValue(selected.symbol, address?.row ?? 0, address?.col ?? 0, editedValue)
         }
-      } else createAtCell(selectedCell, input)
+      } else {
+        const nextCell = createAtCell(selectedCell, input)
+        setSelectedCell(nextCell)
+        setGridSelection({
+          current: { cell: nextCell, range: { x: nextCell[0], y: nextCell[1], width: 1, height: 1 }, rangeStack: [] },
+          rows: CompactSelection.empty(), columns: CompactSelection.empty(),
+        })
+        setGridVersion((version) => version + 1)
+      }
       setFormulaDraft(undefined)
       setNotice('')
       return true
@@ -264,29 +297,56 @@ function App() {
       return true
     } catch (error) { showError(error); return false }
   }
-  const importFile = async (file?: File) => {
+  const importFile = (file?: CsvFile) => {
     if (!file) return
     try {
-      const imported = importCsv(await file.text(), { row: selectedCell[1], col: selectedCell[0] }, Object.keys(blocks))
-      if (!imported.length) throw new Error('No numeric CSV columns were found.')
+      const imported = importCsv(file.content, { row: selectedCell[1], col: selectedCell[0] }, Object.keys(blocks), file)
+      if (!imported.length) throw new Error('No CSV data columns were found.')
       addBlocks(imported)
       setNoticeIsError(false); setNotice(`Imported ${imported.length} variable(s).`)
     } catch (error) { showError(error) }
   }
+  const chooseImport = async () => {
+    try { importFile(await chooseCsvFile()) } catch (error) { showError(error) }
+  }
+  const linkSelectedCsv = async (symbol: string, column: number) => {
+    try {
+      const file = await chooseCsvFile()
+      if (!file) return
+      const source = importCsv(file.content, { row: 0, col: 0 }).find((block) => block.anchor.col === column)
+      if (!source) throw new Error(`Column ${column + 1} is unavailable in ${file.name}.`)
+      linkCsvSource(symbol, {
+        reference: file.reference, name: file.name, column, originalData: source.data,
+        originalEmptyCells: source.unfilled ? source.data.map((_, row) => [row, 0]) : source.emptyCells ?? [],
+      })
+      setNoticeIsError(false); setNotice(`Linked ${symbol} to ${file.name}.`)
+    } catch (error) { showError(error) }
+  }
   const handlePaste = (item: Item, values: readonly (readonly string[])[], target?: CellAddress) => {
     try {
-      const parsed = parseClipboard(values.map((row) => row.join('\t')).join('\n'))
-      if (!parsed || parsed.some((row) => row.length !== parsed[0].length)) throw new Error('Paste a rectangular selection of numeric values.')
-      if (target && target.role !== 'label' && blocks[target.symbol]) {
-        editValues(target.symbol, target.row, target.col, parsed)
-      } else {
+      const parsed = parseClipboardValues(values)
+      if (!parsed) throw new Error('Paste a rectangular selection of values.')
+      const allBlank = parsed.every((row) => row.every((value) => value === ''))
+      if (!pasteIntoExisting(item, parsed, target && blocks[target.symbol] ? target : undefined, pasteValuesAt, addresses)) {
+        if (allBlank) return
         const used = new Set(Object.keys(blocks))
         const imported = parsed[0].map((_, columnIndex) => {
           let suffix = columnIndex + 1
           while (used.has(`Pasted${suffix}`)) suffix += 1
           const symbol = `Pasted${suffix}`
           used.add(symbol)
-          return createBlock({ displayName: symbol, symbol, mode: 'root', anchor: { row: item[1], col: item[0] + columnIndex }, data: parsed.map((row) => [row[columnIndex]]) })
+          const column = parsed.map((row) => row[columnIndex])
+          const allBlank = column.every((value) => value === '')
+          const block = createBlock({
+            displayName: symbol, symbol, mode: 'root',
+            anchor: { row: item[1], col: item[0] + columnIndex },
+            data: column.map((value) => [value === '' ? 0 : value]),
+            ...(allBlank ? { unfilled: true } : {}),
+          })
+          const emptyCells: Array<[number, number]> = []
+          column.forEach((value, row) => { if (value === '') emptyCells.push([row, 0]) })
+          if (emptyCells.length && !allBlank) block.emptyCells = emptyCells
+          return block
         })
         addBlocks(imported)
       }
@@ -297,6 +357,7 @@ function App() {
     try {
       if (!commitEntryRef.current) throw new Error('The worksheet is not ready to save.')
       if (!commitEntryRef.current()) return false
+      if (editorOpen && commitEditorRef.current && !await commitEditorRef.current()) return false
       if (formulaDraft?.key === fieldKey && !commitFormula()) return false
       if (symbolDraft && symbolDraft.id === selected?.id) {
         if (!commitSymbol()) return false
@@ -385,7 +446,7 @@ function App() {
       else useWorkspaceStore.temporal.getState().undo()
     }} onDragOver={(event) => { if (Array.from(event.dataTransfer.types).includes('Files')) event.preventDefault() }} onDrop={(event) => {
       const file = Array.from(event.dataTransfer.files).find((candidate) => candidate.name.toLowerCase().endsWith('.csv'))
-      if (file) { event.preventDefault(); void importFile(file) }
+      if (file) { event.preventDefault(); void droppedCsvFile(file).then(importFile).catch(showError) }
     }}>
       <nav className="ribbon" aria-label="Workspace tools">
         <div className="ribbon-group" role="group" aria-label="File">
@@ -394,7 +455,7 @@ function App() {
             <button className="ribbon-primary" aria-label="Open (.clay)" title="Open (.clay) (Ctrl+O)" onClick={() => requestReplacement(handleLoad)}><FolderOpen aria-hidden="true" /> Open</button>
             <button className="ribbon-primary" aria-label="Save (.clay)" title="Save (.clay) (Ctrl+S)" onClick={() => void handleSave()}><Save aria-hidden="true" /> Save</button>
             <div className="ribbon-stack">
-              <div className="ribbon-row"><button aria-label="Save As (.clay)" title="Save As (Ctrl+Shift+S)" onClick={() => void handleSave(true)}><SaveAll aria-hidden="true" /></button><button aria-label="Import CSV" title="Import CSV" onClick={() => csvInput.current?.click()}><FileUp aria-hidden="true" /></button><button aria-label="Export CSV" title="Export CSV" onClick={handleExport}><FileDown aria-hidden="true" /></button></div>
+              <div className="ribbon-row"><button aria-label="Save As (.clay)" title="Save As (Ctrl+Shift+S)" onClick={() => void handleSave(true)}><SaveAll aria-hidden="true" /></button><button aria-label="Import CSV" title="Import CSV" onClick={() => void chooseImport()}><FileUp aria-hidden="true" /></button><button aria-label="Export CSV" title="Export CSV" onClick={handleExport}><FileDown aria-hidden="true" /></button></div>
               <div className="ribbon-row"><button aria-label="Undo" disabled={!canUndo} title="Undo (Ctrl+Z)" onClick={() => useWorkspaceStore.temporal.getState().undo()}><Undo2 aria-hidden="true" /></button><button aria-label="Redo" disabled={!canRedo} title="Redo (Ctrl+Y or Ctrl+Shift+Z)" onClick={() => useWorkspaceStore.temporal.getState().redo()}><Redo2 aria-hidden="true" /></button></div>
             </div>
           </div>
@@ -473,14 +534,17 @@ function App() {
           <div className="ribbon-content">
             <button className="ribbon-primary" aria-label="+ Variable" onClick={handleAddVariable}><Plus aria-hidden="true" /> Variable</button>
             <button className="ribbon-primary" aria-label="+ Plot" onClick={handleAddPlot}><ChartNoAxesCombined aria-hidden="true" /> Plot</button>
+            <button className="ribbon-primary" aria-label="Workspace editor" aria-pressed={editorOpen} onClick={() => {
+              if (!editorOpen) setEditorOpen(true)
+              else if (commitEditorRef.current) void commitEditorRef.current().then((applied) => { if (applied) setEditorOpen(false) })
+            }}><CodeXml aria-hidden="true" /> Editor</button>
             <div className="ribbon-stack">
-              <div className="ribbon-row"><button aria-label="Delete variable" disabled={!selected} title="Delete selected variable" onClick={() => selected && clearSelection([{ symbol: selected.symbol, row: 0, col: 0, role: 'label' }])}><Trash2 aria-hidden="true" /></button></div>
+              <div className="ribbon-row"><button aria-label="Delete variable" disabled={!selected} title="Delete selected variable" onClick={() => selected && clearSelection([{ symbol: selected.symbol, row: 0, col: 0, role: 'label' }])}><Trash2 aria-hidden="true" /></button><button aria-label="Formula function help" title="Formula function help" onClick={() => { try { setHelpEntries(mathFunctionHelp()) } catch (error) { showError(error) } }}><CircleHelp aria-hidden="true" /></button></div>
               <div className="ribbon-row"><select aria-label="Theme" value={themeMode} onChange={(event) => setThemeMode(event.target.value as 'light' | 'dark' | 'system')}><option value="system">Match system</option><option value="light">Light</option><option value="dark">Dark</option></select></div>
             </div>
           </div>
           <span className="ribbon-label">Math</span>
         </div>
-        <input ref={csvInput} className="visually-hidden" type="file" accept=".csv,text/csv" onChange={(event) => { void importFile(event.target.files?.[0]); event.currentTarget.value = '' }} />
       </nav>
       <div className="formula-bar" aria-label="Formula bar">
         <input className="name-box" aria-label="Name and symbol" value={name} readOnly={!selected} onChange={(event) => setNameDraft({ key: fieldKey, value: event.target.value })} onKeyDown={(event) => { if (event.key === 'Enter') { event.preventDefault(); commitName() } }} />
@@ -490,8 +554,12 @@ function App() {
         {formulaSuggestions.menu && <div className="formula-suggestion-anchor">{formulaSuggestions.menu}</div>}
         {selected?.error && <span className="formula-error" role="alert" title={selected.error}><CircleAlert aria-hidden="true" /> {selected.error}</span>}
       </div>
-      <GridCanvas key={gridVersion} initialCell={selectedCell} blocks={blocks} plots={plots} cellFormats={cellFormats ?? {}} columnWidths={columnWidths ?? {}} dark={dark} selectedSymbol={selected?.symbol} onSelect={selectCell} onPickVariable={pickFormulaVariable} onSelectionChange={(selection, columns, rows) => { setGridSelection(selection); setGridSize({ columns, rows }) }} onEmptyDraft={setGridDraft} commitEntryRef={commitEntryRef} onEmptyCommit={createAtCell} onValueEdit={editValue} onResizeBlock={resizeBlock} onClearSelection={clearSelection} onMoveBlocks={moveBlocks} onColumnWidth={setColumnWidth} onRenameBlock={renameBlock} onPlotChange={updatePlot} onPlotRemove={removePlot} onPasteValues={handlePaste} onError={showError} />
+      <div className={`worksheet-content${editorOpen ? ' with-editor' : ''}`}>
+        <GridCanvas key={`grid-${gridVersion}`} initialCell={selectedCell} blocks={blocks} plots={plots} cellFormats={cellFormats ?? {}} columnWidths={columnWidths ?? {}} dark={dark} selectedSymbol={selected?.symbol} onSelect={selectCell} onPickVariable={pickFormulaVariable} onSelectionChange={(selection, columns, rows) => { setGridSelection(selection); setGridSize({ columns, rows }) }} onEmptyDraft={setGridDraft} commitEntryRef={commitEntryRef} onEmptyCommit={createAtCell} onValueEdit={editValue} onFormatCells={(ranges, patch) => formatCells(ranges, patch)} onResizeBlock={resizeBlock} onClearSelection={clearSelection} onMoveBlocks={moveBlocks} onColumnWidth={setColumnWidth} onRenameBlock={renameBlock} onPlotChange={updatePlot} onPlotRemove={removePlot} onPasteValues={handlePaste} onError={showError} />
+        {editorOpen && <WorkspaceEditor key={`editor-${gridVersion}`} workspace={editorWorkspace} getWorkspace={currentWorkspace} onApply={replaceWorkspace} onDraftChange={setEditorDraftDirty} onClose={() => setEditorOpen(false)} selectedSymbol={selected?.symbol} onLinkCsv={linkSelectedCsv} commitRef={commitEditorRef} />}
+      </div>
     </main>}
+    {helpEntries && <FunctionHelp additional={helpEntries} onClose={() => setHelpEntries(undefined)} />}
     {notice && <div className="status-message" role="status">{noticeIsError && <CircleAlert aria-hidden="true" />} {notice}<button onClick={() => setNotice('')} aria-label="Dismiss message">×</button></div>}
     {pendingAction && <div className="document-dialog-backdrop"><div className="document-dialog" role="dialog" aria-modal="true" aria-labelledby="save-dialog-title" onKeyDown={(event) => { if (event.key === 'Escape') setPendingAction(undefined) }}><h2 id="save-dialog-title">Save changes to {documentInfo.name}?</h2><p>Your changes will be lost if you don’t save them.</p><div className="document-dialog-actions">
       <button autoFocus onClick={() => setPendingAction(undefined)}>Cancel</button>

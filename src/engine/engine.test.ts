@@ -51,16 +51,18 @@ describe('workspace calculations', () => {
       { row: 1, col: 2 },
     )
 
-    expect(imported.map((block) => block.symbol)).toEqual(['Velocity', 'Velocity_2'])
+    expect(imported.map((block) => block.symbol)).toEqual(['Velocity', 'Velocity_2', 'Notes'])
     expect(imported[0].format.unit).toBe('m/s')
     expect(imported[1].anchor).toEqual({ row: 1, col: 3 })
     expect(imported[0].data).toEqual([[10], [30]])
+    expect(imported[2].data).toEqual([['fast'], ['slow']])
+    expect(imported[2].anchor).toEqual({ row: 1, col: 4 })
   })
 
-  it('rejects clipboard content that includes non-numeric cells', () => {
+  it('preserves rectangular clipboard strings and empty cells', () => {
     expect(parseClipboard('1\t2\n3\t4')).toEqual([[1, 2], [3, 4]])
-    expect(parseClipboard('1\tname')).toBeUndefined()
-    expect(parseClipboard('1\t\n3\t4')).toBeUndefined()
+    expect(parseClipboard('1\tname')).toEqual([[1, 'name']])
+    expect(parseClipboard('1\t\n3\t4')).toEqual([[1, ''], [3, 4]])
   })
 
   it('round-trips floating plots and accepts workspaces saved before plots existed', () => {

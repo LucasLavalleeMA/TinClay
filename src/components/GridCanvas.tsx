@@ -2,13 +2,14 @@ import { lazy, Suspense, useLayoutEffect, useMemo, useRef, useState } from 'reac
 import { Settings2 } from 'lucide-react'
 import DataEditor, { CompactSelection, GridCellKind, type DataEditorRef, type GridCell, type GridColumn, type GridSelection, type Item } from '@glideapps/glide-data-grid'
 import '@glideapps/glide-data-grid/dist/index.css'
-import type { CellFormat, GridRange, PlotBlock, VariableBlock } from '../types/workspace'
+import type { CellFormat, CellValue, GridRange, PlotBlock, VariableBlock } from '../types/workspace'
 import { selectionRanges, selectedBlockCells, spatialIndex, visibleCellEdges, type CellAddress } from '../engine/spatial'
 import { isEmptyValue } from '../engine/missingValues'
 import { columnAt, columnOffsets, DEFAULT_COLUMN_WIDTH, nearestColumnEdge, viewportOrigin } from '../engine/geometry'
 import { useFormulaSuggestions } from './FormulaSuggestions'
 import { PlotSettingsPanel } from './PlotSettingsPanel'
 import { isMatrixPlot, makePlotFigure, plotSettings } from '../engine/plots'
+import { formatShortcutPatch, labelCopyData, parseCellValueInput } from './gridInteractions'
 
 const Plot = lazy(() => import('react-plotly.js'))
 const COLUMN_WIDTH = DEFAULT_COLUMN_WIDTH
@@ -52,8 +53,9 @@ interface Props {
   onSelectionChange: (selection: GridSelection, columns: number, rows: number) => void
   onEmptyDraft: (draft: { item: Item; value: string } | undefined) => void
   commitEntryRef: React.MutableRefObject<(() => boolean) | undefined>
-  onEmptyCommit: (item: Item, value: string) => void
-  onValueEdit: (symbol: string, row: number, col: number, value: number) => void
+  onEmptyCommit: (item: Item, value: string) => Item | void
+  onValueEdit: (symbol: string, row: number, col: number, value: CellValue) => void
+  onFormatCells: (ranges: GridRange[], patch: Partial<CellFormat>) => void
   onResizeBlock: (symbol: string, rows: number, cols: number) => void
   onClearSelection: (cells: CellAddress[], ranges?: GridRange[]) => void
   onMoveBlocks: (symbols: string[], rowDelta: number, colDelta: number) => void
@@ -77,7 +79,7 @@ function columnName(index: number): string {
 }
 
 export function GridCanvas(props: Props) {
-  const { initialCell, blocks, plots, cellFormats, columnWidths, dark, selectedSymbol, onSelect, onPickVariable, onSelectionChange, onEmptyDraft, commitEntryRef, onEmptyCommit, onValueEdit, onResizeBlock, onClearSelection, onMoveBlocks, onColumnWidth, onRenameBlock, onPlotChange, onPlotRemove, onPasteValues, onError } = props
+  const { initialCell, blocks, plots, cellFormats, columnWidths, dark, selectedSymbol, onSelect, onPickVariable, onSelectionChange, onEmptyDraft, commitEntryRef, onEmptyCommit, onValueEdit, onFormatCells, onResizeBlock, onClearSelection, onMoveBlocks, onColumnWidth, onRenameBlock, onPlotChange, onPlotRemove, onPasteValues, onError } = props
   const gridRef = useRef<DataEditorRef>(null)
   const shellRef = useRef<HTMLDivElement>(null)
   const viewportRef = useRef({ x: 48, y: 36, scrollLeft: 0, scrollTop: 0 })
@@ -167,17 +169,18 @@ export function GridCanvas(props: Props) {
       const name = block.displayName === block.symbol ? block.displayName : `${block.displayName} (${block.symbol})`
       const text = `${block.mode === 'derived' ? 'ƒ ' : ''}${name}${block.format.unit ? ` · ${block.format.unit}` : ''}`
       return {
-        kind: GridCellKind.Text, data: text, displayData: text, allowOverlay: false, cursor: 'grab',
-        contentAlign: alignment,
+        kind: GridCellKind.Text, data: text, displayData: text, copyData: labelCopyData(block), allowOverlay: false, cursor: 'grab',
+        contentAlign: format?.alignment,
         themeOverride: { bgCell: block.error ? dark ? '#4a3030' : '#f9eae8' : dark ? '#393438' : '#ffffff', textDark: block.error ? dark ? '#ffb6ad' : '#a5362b' : dark ? '#f0dedd' : '#202020', ...style },
       }
     }
     if (address.role === 'ghost') {
-      return { kind: GridCellKind.Number, data: undefined, displayData: '+', allowOverlay: true, contentAlign: alignment, themeOverride: { textDark: dark ? '#c1a8a4' : '#a28b89', bgCell: dark ? '#302b2d' : '#ffffff', ...style } }
+      return { kind: GridCellKind.Number, data: undefined, displayData: '+', copyData: '', allowOverlay: true, contentAlign: alignment, themeOverride: { textDark: dark ? '#c1a8a4' : '#a28b89', bgCell: dark ? '#302b2d' : '#ffffff', ...style } }
     }
     const value = isEmptyValue(block, address.row, address.col) ? undefined : block.data[address.row]?.[address.col] ?? 0
+    const displayValue = value === undefined ? '' : typeof value === 'number' ? formatValue(value, block) : value
     return {
-      kind: GridCellKind.Number, data: value, displayData: value === undefined ? '' : formatValue(value, block),
+      kind: GridCellKind.Text, data: value === undefined ? '' : String(value), displayData: displayValue, copyData: value === undefined ? '' : String(value),
       allowOverlay: true,
       contentAlign: alignment ?? (block.format.alignDecimal ? undefined : 'right'),
       themeOverride: { ...(block.error ? { bgCell: dark ? '#4a3030' : '#f9eae8', textDark: dark ? '#ffb6ad' : '#a5362b' } : block.mode === 'derived' && dark ? { bgCell: '#2e292c' } : {}), ...style },
@@ -226,15 +229,19 @@ export function GridCanvas(props: Props) {
     if (!emptyEntry || finishingEmpty.current) return true
     finishingEmpty.current = true
     try {
-      if (!cancel && emptyEntry.value.trim()) {
+      let nextItem: Item | void = undefined
+      if (!cancel && (emptyEntry.address ? emptyEntry.value !== '' : emptyEntry.value.trim() !== '')) {
         if (emptyEntry.address) {
-          const value = Number(emptyEntry.value)
-          if (!Number.isFinite(value)) throw new Error('Enter a finite numeric value.')
+          const value = parseCellValueInput(emptyEntry.value)
           onValueEdit(emptyEntry.address.symbol, emptyEntry.address.row, emptyEntry.address.col, value)
-        } else onEmptyCommit(emptyEntry.item, emptyEntry.value)
+        } else nextItem = onEmptyCommit(emptyEntry.item, emptyEntry.value)
       }
       setEmptyEntry(undefined)
       onEmptyDraft(undefined)
+      if (nextItem) {
+        updateSelection({ current: { cell: nextItem, range: { x: nextItem[0], y: nextItem[1], width: 1, height: 1 }, rangeStack: [] }, rows: CompactSelection.empty(), columns: CompactSelection.empty() })
+        onSelect(nextItem)
+      }
       if (cancel) onSelect(emptyEntry.item)
       if (focusGrid) requestAnimationFrame(() => gridRef.current?.focus())
       return true
@@ -443,15 +450,38 @@ export function GridCanvas(props: Props) {
         }}
         onCellEdited={(item, cell) => {
           const address = addresses.get(`${item[0]},${item[1]}`)
-          if (address && address.role !== 'label' && cell.kind === GridCellKind.Number && typeof cell.data === 'number' && Number.isFinite(cell.data)) {
-            try { onValueEdit(address.symbol, address.row, address.col, cell.data) } catch (error) { onError(error) }
+          if (address && address.role !== 'label') {
+            const value = cell.kind === GridCellKind.Number && typeof cell.data === 'number' && Number.isFinite(cell.data)
+              ? cell.data
+              : cell.kind === GridCellKind.Text && typeof cell.data === 'string'
+                ? parseCellValueInput(cell.data)
+                : undefined
+            if (value !== undefined || cell.kind === GridCellKind.Text && cell.data === '') {
+              try { onValueEdit(address.symbol, address.row, address.col, value ?? '') } catch (error) { onError(error) }
+            }
           }
         }}
         onKeyDown={(event) => {
           const item = selection.current?.cell
           const address = item && addresses.get(`${item[0]},${item[1]}`)
+          if (item && (event.ctrlKey || event.metaKey) && !event.altKey) {
+            const patch = formatShortcutPatch(event.key, cellFormats[`${item[0]},${item[1]}`])
+            if (patch) {
+              event.cancel()
+              event.preventDefault()
+              try { onFormatCells(selectionRanges(selection, columnCount, rowCount), patch) } catch (error) { onError(error) }
+              return
+            }
+          }
+          if (item && address?.role === 'label' && event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) {
+            const block = blocks[address.symbol]
+            event.cancel()
+            event.preventDefault()
+            setEditing({ symbol: block.symbol, name: event.key, newSymbol: block.symbol, unit: block.format.unit ?? '' })
+            return
+          }
           if (item && event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey &&
-              (!address || address.role !== 'label' && (address.role === 'ghost' || isEmptyValue(blocks[address.symbol], address.row, address.col)))) {
+              (!address || address.role !== 'label')) {
             event.cancel()
             event.preventDefault()
             onSelect(item)
@@ -470,8 +500,8 @@ export function GridCanvas(props: Props) {
           const address = addresses.get(`${args.col},${args.row}`)
           const block = address && blocks[address.symbol]
           const format = cellFormats[`${args.col},${args.row}`]
-          if (address?.role === 'value' && block?.format.alignDecimal && !args.cell.contentAlign && args.cell.kind === GridCellKind.Number) {
-            const formatted = args.cell.displayData ?? String(args.cell.data ?? '')
+          if (address?.role === 'value' && block?.format.alignDecimal && !args.cell.contentAlign && typeof block.data[address.row]?.[address.col] === 'number') {
+            const formatted = args.cell.kind === GridCellKind.Text || args.cell.kind === GridCellKind.Number ? args.cell.displayData : ''
             const decimalIndex = formatted.indexOf('.')
             const integer = decimalIndex === -1 ? formatted : formatted.slice(0, decimalIndex)
             const fraction = decimalIndex === -1 ? '' : formatted.slice(decimalIndex)
